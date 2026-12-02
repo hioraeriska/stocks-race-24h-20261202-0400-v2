@@ -112,6 +112,24 @@ function trail(hist: number[], k: number, w: number): number {
   return now / then - 1;
 }
 
+// Trend-rider entry: the 120-minute return clears +150 bps with the
+// 60-minute return confirming above +100 bps, and we can afford the trade.
+function shouldEnterTrend(t120: number, t60: number, cash: bigint): boolean {
+  return t120 > RIDER_BUY && t60 > RIDER_CONFIRM_MIN && cash >= RIDER_SIZE;
+}
+
+// Trend-rider exit: the 120-minute return fades below +50 bps, or it has
+// dropped 200 bps off its peak since we entered.
+function shouldExitTrend(t120: number, peak: number): boolean {
+  return t120 < RIDER_SELL || t120 < peak - RIDER_DROP;
+}
+
+// Record one bar's close; a missing close carries the previous one forward
+// (or 0 before the first bar) so the trailing returns never see a gap.
+function recordClose(hist: number[], close: bigint | null): void {
+  hist.push(close === null ? (hist.length > 0 ? hist[hist.length - 1] : 0) : Number(close));
+}
+
 await runBars({
   onBatch(state, batch) {
     if (isDev === null) isDev = state.hello.first_close_ms < DEV_CUTOFF_MS;
@@ -150,8 +168,7 @@ await runBars({
 
     // Race mode: record closes, then ride strong 120-minute trends.
     for (const s of SYMBOLS) {
-      const c = state.close(s);
-      closes[s].push(c === null ? (closes[s].length > 0 ? closes[s][closes[s].length - 1] : 0) : Number(c));
+      recordClose(closes[s], state.close(s));
     }
     for (const s of SYMBOLS) {
       const qty = state.positions.get(s)?.qty ?? 0n;
@@ -162,14 +179,14 @@ await runBars({
       const t120 = trail(closes[s], bar, RIDER_LOOK);
       const t60 = trail(closes[s], bar, RIDER_CONFIRM);
       if (!riding[s]) {
-        if (t120 > RIDER_BUY && t60 > RIDER_CONFIRM_MIN && state.cash >= RIDER_SIZE) {
+        if (shouldEnterTrend(t120, t60, state.cash)) {
           orders.push({ side: 'buy', symbol: s, notional_quote_units: RIDER_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
           riding[s] = true;
           peak120[s] = t120;
         }
       } else {
         if (t120 > peak120[s]) peak120[s] = t120;
-        if (t120 < RIDER_SELL || t120 < peak120[s] - RIDER_DROP) {
+        if (shouldExitTrend(t120, peak120[s])) {
           if (qty > 0n) {
             orders.push({ side: 'sell', symbol: s, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           }
